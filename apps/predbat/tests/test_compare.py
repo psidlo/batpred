@@ -41,8 +41,8 @@ class _FakePredbat:
     pre_saving_for_session_minutes = Fetch.pre_saving_for_session_minutes
 
     def __init__(self):
-        self.currency_scale = 1.0
         """Initialise stub with representative hardware defaults."""
+        self.currency_scale = 1.0
         self.soc_kw = 5.0
         self.soc_max = 10.0
         self.battery_rate_max_charge = 3.0 * 1000 / MINUTE_WATT
