@@ -28,12 +28,12 @@ jobs:
         run: |
           cd coverage
           python ../apps/predbat/unit_test.py --test currency_scale --test currency_calibration --test kernel_parity --test manual_soc --test manual_soc_max --test compute_metric --test execute --test inverter_rate_no_entity_execute --test inverter_rate_no_entity_execute_10kw
-      - name: Quick regression suite
+      - name: Full regression suite
         env:
           PREDBAT_KERNEL_REQUIRED: "1"
         run: |
           cd coverage
-          python ../apps/predbat/unit_test.py --quick --jobs 4
+          python ../apps/predbat/unit_test.py --jobs 4
       - run: bash apps/predbat/build_kernel.sh
   frontend:
     runs-on: ubuntu-latest
@@ -59,11 +59,6 @@ jobs:
         with:
           version: 0.16.0
       - run: bash apps/predbat/build_kernel_cross.sh
-      - name: Upload cross-built kernels
-        uses: actions/upload-artifact@v4
-        with:
-          name: prediction-kernels-zig-0.16.0
-          path: apps/predbat/prediction_kernel_lib_*.so
-          if-no-files-found: error
-      - name: Check packaged kernels against clean cross-build
-        run: git diff --exit-code -- 'apps/predbat/prediction_kernel_lib_*.so'
+      - name: Verify packaged kernel contents against clean cross-build
+        # Zig's output is executable even when the tracked shared library is not.
+        run: git -c core.fileMode=false diff --exit-code -- 'apps/predbat/prediction_kernel_lib_*.so'
