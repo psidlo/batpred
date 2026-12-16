@@ -55,6 +55,8 @@ from const import (
     CAR_CHARGING_LIMIT_UNCAPPED,
     DISPATCH_SOURCE_CHARGER_SCHEDULE,
     CAR_CHARGING_NOW_POWER_W,
+    CAR_CHARGING_NOW_RESPONSE,
+    CAR_CHARGING_PLANNED_RESPONSE,
     CAR_MANUAL_SOC_LATE_MINUTES,
     CAR_MANUAL_SOC_UNPLUG_MINUTES,
     CAR_MANUAL_SOC_IDLE_MINUTES,
@@ -3754,10 +3756,10 @@ class Fetch:
         """
         Work out min and max rates
         """
-        rate_min = 99999
+        rate_min = float("inf")
         rate_min_minute = 0
         rate_max_minute = 0
-        rate_max = 0
+        rate_max = -float("inf")
         rate_average = 0
         rate_n = 0
         rate = 0
@@ -3777,8 +3779,9 @@ class Fetch:
                     rate_average += rate
                     rate_n += 1
                 minute += 1
-        if rate_n:
-            rate_average /= rate_n
+        if not rate_n:
+            return 99999, 0, 0, rate_min_minute, rate_max_minute
+        rate_average /= rate_n
 
         return dp2(rate_min), dp2(rate_max), dp2(rate_average), rate_min_minute, rate_max_minute
 
@@ -3812,8 +3815,8 @@ class Fetch:
         if not saving_minutes or not rate_base:
             return self.rate_minmax(rates)[:3]
 
-        rate_min = 99999
-        rate_max = 0
+        rate_min = float("inf")
+        rate_max = -float("inf")
         rate_total = 0
         rate_n = 0
 
@@ -3893,8 +3896,8 @@ class Fetch:
         pv_light_dark = pv_light_dark or {}
         minute = start_minute
         found_rates = []
-        lowest = 99
-        highest = -99
+        lowest = float("inf")
+        highest = -float("inf")
 
         while True:
             rate_low_start, rate_low_end, rate_low_average = self.find_charge_window(rates, minute, threshold_rate, find_high, alt_rates=alt_rates, pv_light_dark=pv_light_dark)
@@ -3915,6 +3918,8 @@ class Fetch:
             else:
                 break
 
+        if not found_rates:
+            return found_rates, 99, -99
         return found_rates, lowest, highest
 
     def find_low_rate_windows(self, alt_rates=None, pv_light_dark=None):
@@ -4197,8 +4202,8 @@ class Fetch:
         self.car_charging_exclusive = [False for c in range(self.num_cars)]
         self.car_charging_plan_enable = [True for c in range(self.num_cars)]
 
-        self.car_charging_planned_response = [str(response).lower() for response in self.get_arg("car_charging_planned_response", ["yes", "on", "enable", "true"])]
-        self.car_charging_now_response = [str(response).lower() for response in self.get_arg("car_charging_now_response", ["yes", "on", "enable", "true", "charging"])]
+        self.car_charging_planned_response = [str(response).lower() for response in self.get_arg("car_charging_planned_response", CAR_CHARGING_PLANNED_RESPONSE)]
+        self.car_charging_now_response = [str(response).lower() for response in self.get_arg("car_charging_now_response", CAR_CHARGING_NOW_RESPONSE)]
         self.car_charging_from_battery = self.get_arg("car_charging_from_battery")
 
         # Car charging planned sensor
