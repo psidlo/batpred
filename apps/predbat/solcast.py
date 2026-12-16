@@ -114,6 +114,7 @@ class SolarAPI(ComponentBase):
         self.pv_forecast_d3 = pv_forecast_d3
         self.pv_forecast_d4 = pv_forecast_d4
         self.pv_scaling = pv_scaling
+        self.published_pv_scaling = pv_scaling
         # PV calibration evidence store (pv_calibration_update_evidence); None until the first update has run
         self.pv_calibration_evidence = None
         self.pv_calibration_loaded = False
@@ -1999,6 +2000,9 @@ class SolarAPI(ComponentBase):
         Fetch the PV Forecast data from Solcast
         either via HA or direct to their cloud
         """
+        # Snapshot the live setting once so conversion, calibration and its evidence scan
+        # use the same scale even if a setting changes during an awaited download.
+        self.pv_scaling = self.get_arg("pv_scaling", default=1.0)
         pv_forecast_minute = {}
         pv_forecast_minute10 = {}
         pv_forecast_minute90 = {}
@@ -2214,6 +2218,12 @@ class SolarAPI(ComponentBase):
             )
             self.publish_pv_stats(pv_forecast_data, divide_by / period, period)
             self.pack_and_store_forecast(pv_forecast_minute, pv_forecast_minute10, pv_forecast_minute90)
+            if self.pv_scaling != self.published_pv_scaling:
+                # The config event may already have replanned using the previous forecast.
+                # Replan after the replacement forecast is available to the planner.
+                self.published_pv_scaling = self.pv_scaling
+                self.base.plan_valid = False
+                self.base.update_pending = True
             if self.stale_forecast_sources:
                 # The plan still gets the cached forecast, but a failed refresh is not a success: leaving the
                 # stamp alone lets the component's 60-minute liveness bound report it unhealthy if it persists (#6551).
