@@ -67,7 +67,8 @@
 // ABI 12 (main): the charge and discharge curves are rate grid curve rows of PK_CURVE_WIDTH (the battery rate grids).
 // ABI 14: the car cancel branch's ABI 13 merged with main's ABI 12 - the cancel table and the PK_CURVE_WIDTH curve rows.
 // ABI 15: inverter_reserve_full_only_above_80 follows inverter_support_feedin_first in PkContext (#6423).
-#define PK_ABI_VERSION 15
+// ABI 16: add the currency scale to the context.
+#define PK_ABI_VERSION 16
 #define PK_CURVE_WIDTH 103 // a rate grid curve row: 101 SoC percents, the rated rate, then the absolute temperature cap
 // Parity 14: the explicit (mode, target, power) fields replace the packed double throughout the hot
 // loop (see the ABI 6 note); the floor a target exports to now reads the target field, matching
@@ -93,7 +94,8 @@
 // Parity 21 to 23 (main): the battery rate grids - each step's charge and discharge rate from a rate grid curve row.
 // Parity 24: the car cancel branch's parity 22 merged with main's parity 23.
 // Parity 25: a Powerwall hold in the 81-96% band charges its grid top-up losses to metric_keep (#6423).
-#define PK_PARITY_REVISION 25
+// Parity 26: scale monetary floors and round monetary results at the Python boundary.
+#define PK_PARITY_REVISION 26
 #define PK_MAX_CARS 8
 #define PK_CANCEL_MAX_SLOTS 64 // Must equal car_cancel.py CAR_CANCEL_MAX_SLOTS (it sizes PkContext's cancel arrays), so a change to either needs an ABI bump - the cancelled set is a 64-bit mask
 #define PK_RUN_EVERY 5 // const.py RUN_EVERY
@@ -402,6 +404,7 @@ struct PkContext {
     int32_t iboost_on_export;
     int32_t has_rate_gas;
     int32_t has_iboost_plan;
+    double currency_scale;
 };
 
 // Per-scenario inputs; field order MUST match the ctypes Structure in prediction_kernel.py.
@@ -1729,7 +1732,7 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
         // Metric keep - prediction.py:1100-1102
         if (best_soc_keep > 0 && soc <= best_soc_keep) {
             // A manual or alert floor still costs something to miss at a free or negative rate (#5162)
-            const double keep_rate = (alert_keep > 0) ? std::max(import_rate, PK_KEEP_TARGET_MIN_RATE) : import_rate;
+            const double keep_rate = (alert_keep > 0) ? std::max(import_rate, PK_KEEP_TARGET_MIN_RATE * c->currency_scale) : import_rate;
             metric_keep += (best_soc_keep - soc) * keep_rate * keep_minute_scaling * step / 60.0;
         }
 
@@ -1737,7 +1740,7 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
         // of held - mirrors prediction.py's best_soc_max block right after the floor.
         if (best_soc_max >= 0 && soc >= best_soc_max) {
             // Likewise a ceiling still costs something to break at a free or negative export rate (#5162)
-            metric_keep += (soc - best_soc_max) * std::max(export_rate, PK_KEEP_TARGET_MIN_RATE) * keep_minute_scaling * step / 60.0;
+            metric_keep += (soc - best_soc_max) * std::max(export_rate, PK_KEEP_TARGET_MIN_RATE * c->currency_scale) * keep_minute_scaling * step / 60.0;
         }
 
         // Import/export accounting - prediction.py:1104-1143
@@ -1808,15 +1811,16 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
         }
     }
 
-    // Returned rounded to 4dp (see round4_fast and ABI 11), so the Python side copies them as they are
-    out->final_metric = round4_fast(final_metric);
+    // Most fields are pre-rounded to 4dp. At non-unit currency_scale, final_metric and metric_keep
+    // remain unrounded until Python applies round_currency() to avoid losing fine monetary boundaries.
+    out->final_metric = (c->currency_scale == 1.0) ? round4_fast(final_metric) : final_metric;
     out->import_kwh_battery = round4_fast(final_import_kwh_battery);
     out->import_kwh_house = round4_fast(final_import_kwh_house);
     out->export_kwh = round4_fast(final_export_kwh);
     out->soc_min = round4_fast(soc_min);
     out->final_soc = round4_fast(final_soc);
     out->battery_cycle = round4_fast(final_battery_cycle);
-    out->metric_keep = round4_fast(final_metric_keep);
+    out->metric_keep = (c->currency_scale == 1.0) ? round4_fast(final_metric_keep) : final_metric_keep;
     out->final_iboost = round4_fast(final_iboost_kwh);
     out->final_carbon_g = round4_fast(final_carbon_g);
     for (int32_t car_n = 0; car_n < PK_MAX_CARS; car_n++) {
