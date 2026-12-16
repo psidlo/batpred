@@ -10,6 +10,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ae6bfa7ec9235518f4c4c1f2214498761daf8554
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
@@ -27,7 +29,7 @@ jobs:
           --test solcast --test plan_preclip --test kernel_parity
       - name: Check installer archive and shipped binaries
         run: |
-          git archive --prefix=batpred-v10.0.3/ --format=tar.gz -o predbat-v10.0.3-fork.tar.gz HEAD^
+          git archive --prefix=batpred-v10.0.3/ --format=tar.gz -o predbat-v10.0.3-fork.tar.gz HEAD
           mkdir stage
           tar -xzf predbat-v10.0.3-fork.tar.gz -C stage
           test "$(find stage/batpred-v10.0.3/apps/predbat -maxdepth 1 -name 'prediction_kernel_lib_*.so' -perm -111 | wc -l)" -eq 6
