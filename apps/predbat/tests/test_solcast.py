@@ -7338,9 +7338,12 @@ def test_fetch_pv_forecast_live_scaling(my_predbat):
 
             entity = "sensor.predbat_pv_forecast_raw"
             previous = initial
-            with test_api.patch_now_utc_exact(), patch("solcast.aiohttp.ClientSession", side_effect=lambda *args, **kwargs: test_api.mock_aiohttp_session()), patch.object(
-                solar, "download_open_meteo_data", return_value=(slots, 10.0)
-            ), patch.object(solar, "download_forecast_solar_data", return_value=(slots, 10.0)):
+            with (
+                test_api.patch_now_utc_exact(),
+                patch("solcast.aiohttp.ClientSession", side_effect=lambda *args, **kwargs: test_api.mock_aiohttp_session()),
+                patch.object(solar, "download_open_meteo_data", return_value=(slots, 10.0)),
+                patch.object(solar, "download_forecast_solar_data", return_value=(slots, 10.0)),
+            ):
                 for scale in scales:
                     base.set_arg("pv_scaling", scale)
                     base.update_pending = False
