@@ -1,4 +1,4 @@
-# Predbat v10.0.3 for psidlo/batpred
+# Predbat v10.0.3 integration
 
 Base: upstream v10.0.3 (`b6baeed7e60ed83651cede3aa17dee991723dd69`).
 The standalone PV fix targets upstream main (`b8d0edaedc072913ae164a63e9bac19b9242e0a7`).
@@ -26,7 +26,7 @@ Check the exact test names with `python unit_test.py --list` if needed. Full qui
 ## Installation and rollback
 
 1. Back up the Predbat application configuration and note the active update branch `feature/currency-scale-v10.0.1`. Retain the previous branch as the rollback target.
-2. Keep `currency_scale: 29` and the existing tariff inputs in haléř. Add `feature/currency-scale-v10.0.3` to the existing `predbat_branch` entries for `predbat_repository: psidlo/batpred`.
+2. Keep `currency_scale: 29` and the existing tariff inputs in haléř. Add `feature/currency-scale-v10.0.3` to `predbat_branch` for the [fork](https://github.com/psidlo/batpred) and restart Predbat so the selector lists it. Turn off automatic updates for the validation window.
 3. With Predbat in Read Only, select the new fork branch in `select.predbat_update`. Check the update log, startup version, native kernel status, configured inverter and price ranges.
 4. Compare the Solcast totals, all three raw forecast attributes and the next plan in Read Only. Allow one forecast interval for each controlled scaling change and check the new plan after the refreshed sensor is published. Restore the desired scaling before resuming inverter control.
 5. For rollback, select the recorded prior branch while in Read Only. If the updater is unavailable, restore the backed-up app and configuration. Verify startup, forecast and plan before resuming control.
