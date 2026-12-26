@@ -1,0 +1,243 @@
+name: Currency calibration v2 validation
+on:
+  push:
+    branches: [ci/6221-calibration-v2-validation]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Index clean upstream
+        run: |
+          npm install -g gitnexus@1.6.12
+          gitnexus analyze --index-only > /tmp/gitnexus-index.log 2>&1 || { cat /tmp/gitnexus-index.log; exit 1; }
+          cat /tmp/gitnexus-index.log
+      - name: Apply exact candidate patch
+        run: |
+          git fetch origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:.ci/currency-calibration-v2.patch" > /tmp/currency-calibration-v2.patch
+          echo "367ba161e9ff1377101ae400c1cb553c1822ca61b7d3656d8bc16bdfd2ebca2a  /tmp/currency-calibration-v2.patch" | sha256sum -c
+          git apply --index /tmp/currency-calibration-v2.patch
+          git diff --cached --check
+          git diff --cached --stat
+      - name: Detect changed symbols before committing
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          expected=set(["apps/predbat/compare.py","apps/predbat/currency.py","apps/predbat/fetch.py","apps/predbat/octopus.py","apps/predbat/plan.py","apps/predbat/prediction.py","apps/predbat/prediction_kernel.cpp","apps/predbat/prediction_kernel.py","apps/predbat/tests/test_compare.py","apps/predbat/tests/test_currency_calibration.py","apps/predbat/unit_test.py","docs/apps-yaml.md"])
+          actual=set(subprocess.check_output(['git','diff','--cached','--name-only'],text=True).splitlines())
+          assert expected==actual,(expected-actual,actual-expected)
+          p=subprocess.Popen(['gitnexus','mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          counter=0
+          def request(method,params=None):
+              global counter
+              counter+=1
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','id':counter,'method':method,'params':params or {}})+'\n');p.stdin.flush()
+              while True:
+                  line=p.stdout.readline()
+                  if not line: raise RuntimeError('MCP ended without response')
+                  try: response=json.loads(line)
+                  except ValueError: continue
+                  if response.get('id')==counter: return response
+          try:
+              result=request('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'predbat-change-check','version':'1'}})
+              assert 'result' in result,result
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
+              listing=request('tools/list')
+              tool=next(t for t in listing['result']['tools'] if t['name']=='detect_changes')
+              schema=tool['inputSchema']['properties']
+              args={'scope':'staged'}
+              if 'repo' in schema: args['repo']='batpred'
+              result=request('tools/call',{'name':'detect_changes','arguments':args})
+              print('DETECT_CHANGES',json.dumps(result),flush=True)
+              assert 'error' not in result and not result.get('result',{}).get('isError'),result
+              assert not any('"error"' in c.get('text','') for c in result.get('result',{}).get('content',[])),result
+          finally:
+              p.terminate()
+          PY
+  code-quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply exact candidate patch
+        run: |
+          git fetch origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:.ci/currency-calibration-v2.patch" > /tmp/currency-calibration-v2.patch
+          echo "367ba161e9ff1377101ae400c1cb553c1822ca61b7d3656d8bc16bdfd2ebca2a  /tmp/currency-calibration-v2.patch" | sha256sum -c
+          git apply --index /tmp/currency-calibration-v2.patch
+          git diff --cached --check
+          git diff --cached --stat
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run upstream pre-commit hooks
+        run: |
+          python -m pip install pre-commit
+          set -o pipefail
+          pre-commit run --all-files 2>&1 | tee /tmp/pre-commit.log
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-log
+          path: /tmp/pre-commit.log
+  cross-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply exact candidate patch
+        run: |
+          git fetch origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:.ci/currency-calibration-v2.patch" > /tmp/currency-calibration-v2.patch
+          echo "367ba161e9ff1377101ae400c1cb553c1822ca61b7d3656d8bc16bdfd2ebca2a  /tmp/currency-calibration-v2.patch" | sha256sum -c
+          git apply --index /tmp/currency-calibration-v2.patch
+          git diff --cached --check
+          git diff --cached --stat
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Cross-build and package all six kernels
+        run: |
+          set -o pipefail
+          bash apps/predbat/build_kernel_cross.sh 2>&1 | tee /tmp/cross-build.log
+          python3 - <<'PY'
+          import ctypes, pathlib
+          files=list(pathlib.Path('apps/predbat').glob('prediction_kernel_lib_*.so'))
+          assert len(files)==6,files
+          lib=ctypes.CDLL(str(pathlib.Path('apps/predbat/prediction_kernel_lib_x86_64.so').resolve()))
+          assert lib.pk_abi_version()==19 and lib.pk_parity_revision()==31
+          print('Six binaries; native ABI 19 / parity 31 confirmed')
+          PY
+          for f in apps/predbat/prediction_kernel_lib_*.so; do
+            case "$(git ls-files -s "$f" | cut -d' ' -f1)" in
+              100755) chmod +x "$f";;
+              100644) chmod -x "$f";;
+              *) exit 1;;
+            esac
+          done
+          sha256sum apps/predbat/prediction_kernel_lib_*.so > /tmp/kernel-sha256.txt
+          tar -cf /tmp/kernels.tar apps/predbat/prediction_kernel_lib_*.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels
+          path: |
+            /tmp/kernels.tar
+            /tmp/kernel-sha256.txt
+            /tmp/cross-build.log
+  regression:
+    needs: cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply exact candidate patch
+        run: |
+          git fetch origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:.ci/currency-calibration-v2.patch" > /tmp/currency-calibration-v2.patch
+          echo "367ba161e9ff1377101ae400c1cb553c1822ca61b7d3656d8bc16bdfd2ebca2a  /tmp/currency-calibration-v2.patch" | sha256sum -c
+          git apply --index /tmp/currency-calibration-v2.patch
+          git diff --cached --check
+          git diff --cached --stat
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernels
+          path: /tmp/validated-kernels
+      - name: Verify the exact packaged binaries
+        run: |
+          tar -xf /tmp/validated-kernels/kernels.tar
+          sha256sum -c /tmp/validated-kernels/kernel-sha256.txt
+          cd coverage
+          python3 ../apps/predbat/verify_kernel_binary.py ../apps/predbat/prediction_kernel_lib_x86_64.so
+      - name: Targeted currency and upstream regression tests
+        env:
+          PREDBAT_KERNEL_REQUIRED: '1'
+        run: |
+          set -o pipefail
+          cd coverage
+          ./run_all --test currency_calibration --test currency_scale --test basic_rates --test window_sort --test kernel_parity --test compute_metric --test manual_soc --test manual_soc_max --test execute --test compare 2>&1 | tee /tmp/targeted.log
+      - name: Full quick suite
+        env:
+          PREDBAT_KERNEL_REQUIRED: '1'
+          PREDBAT_COVERAGE: '1'
+        run: |
+          set -o pipefail
+          cd coverage
+          ./run_all --quick --jobs 4 2>&1 | tee /tmp/quick.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-logs
+          path: |
+            /tmp/targeted.log
+            /tmp/quick.log
+  package:
+    needs: [scope, code-quality, regression, cross-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Apply exact candidate patch
+        run: |
+          git fetch origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:.ci/currency-calibration-v2.patch" > /tmp/currency-calibration-v2.patch
+          echo "367ba161e9ff1377101ae400c1cb553c1822ca61b7d3656d8bc16bdfd2ebca2a  /tmp/currency-calibration-v2.patch" | sha256sum -c
+          git apply --index /tmp/currency-calibration-v2.patch
+          git diff --cached --check
+          git diff --cached --stat
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernels
+          path: /tmp/validated-kernels
+      - name: Commit only the tested patch and exact binaries to isolated staging
+        run: |
+          tar -xf /tmp/validated-kernels/kernels.tar
+          sha256sum -c /tmp/validated-kernels/kernel-sha256.txt
+          git add apps/predbat/prediction_kernel_lib_*.so
+          git diff --cached --check
+          test "$(git diff --cached --name-only | wc -l)" -eq 18
+          git diff --cached --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "feat(currency): calibrate monetary planner heuristics"
+          git push origin HEAD:refs/heads/ci/6221-calibration-v2-built
