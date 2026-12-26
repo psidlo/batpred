@@ -25,7 +25,7 @@ jobs:
       - name: Index clean upstream
         run: |
           npm install -g gitnexus@1.6.12
-          gitnexus analyze --index_only > /tmp/gitnexus-index.log 2>&1 || { cat /tmp/gitnexus-index.log; exit 1; }
+          gitnexus analyze --index-only > /tmp/gitnexus-index.log 2>&1 || { cat /tmp/gitnexus-index.log; exit 1; }
           cat /tmp/gitnexus-index.log
       - name: Run GitNexus impact on changed symbols
         run: |
