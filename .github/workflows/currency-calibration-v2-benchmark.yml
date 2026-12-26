@@ -39,9 +39,11 @@ jobs:
           cat > /tmp/benchmark.py <<'PY'
           import contextlib, json, os, sys, time
           from unittest.mock import patch
-          from benchmark_fixture import run_currency_planner
-          from plan import Plan
-          import prediction_kernel
+          with open(os.environ['BENCH_LOG'], 'a') as startup_log, contextlib.redirect_stdout(startup_log), contextlib.redirect_stderr(startup_log):
+              import unit_test
+              from benchmark_fixture import run_currency_planner
+              from plan import Plan
+              import prediction_kernel
           scale = float(sys.argv[1])
           cases = [(2, 30), (-2, 0), (0, 0), (12, 12)]
           results = []
