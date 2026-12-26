@@ -1,0 +1,60 @@
+name: Currency calibration review impact
+on:
+  push:
+    branches: [ci/currency-7030-review-impact]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f28f465d4a63278b4f48f5d21fb31f4dae7837ac
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Index clean upstream
+        run: |
+          npm install -g gitnexus@1.6.12
+          gitnexus analyze --index-only > /tmp/gitnexus-index.log 2>&1 || { cat /tmp/gitnexus-index.log; exit 1; }
+      - name: Analyse symbols before editing
+        run: |
+          set -o pipefail
+          python3 - <<'PY' | tee /tmp/review-impact.log
+          import json, subprocess
+          p=subprocess.Popen(['gitnexus','mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          counter=0
+          def request(method,params=None):
+              global counter
+              counter+=1
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','id':counter,'method':method,'params':params or {}})+'\n');p.stdin.flush()
+              while True:
+                  line=p.stdout.readline()
+                  if not line: raise RuntimeError('MCP ended without response')
+                  try: response=json.loads(line)
+                  except ValueError: continue
+                  if response.get('id')==counter: return response
+          try:
+              result=request('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'predbat-upstream-check','version':'1'}})
+              assert 'result' in result,result
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
+              listing=request('tools/list')
+              tool=next(t for t in listing['result']['tools'] if t['name']=='impact')
+              for target in ['rate_scan_window','rate_add_io_slots','test_compare','run_rate_add_io_flag_case','run_rate_add_io_slots_flag_tests','run_currency_calibration_tests']:
+                  args={'target':target,'direction':'upstream'}
+                  if 'repo' in tool['inputSchema']['properties']: args['repo']='batpred'
+                  result=request('tools/call',{'name':'impact','arguments':args})
+                  print('IMPACT',target,json.dumps(result),flush=True)
+                  assert 'error' not in result and not result.get('result',{}).get('isError'),result
+                  assert not any('"error"' in c.get('text','') for c in result.get('result',{}).get('content',[])),result
+          finally:
+              p.terminate()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: review-impact
+          path: /tmp/review-impact.log
