@@ -1,0 +1,69 @@
+name: Currency calibration deployment validation
+on:
+  push:
+    branches: [ci/currency-calibration-v2-integration]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bde6541638a5bb96759db912c9f9d1b7e56c01cf
+          fetch-depth: 0
+      - name: Apply reviewed PV scaling change
+        run: |
+          git fetch origin 708d1935145e78aad589f2466ccd37bc83ebd1aa
+          git diff 65521297c6180aa20d1b12a77f09e279e99b6d04...708d1935145e78aad589f2466ccd37bc83ebd1aa > /tmp/pv.patch
+          git apply --index /tmp/pv.patch
+          git diff --cached --check
+          git diff --cached --stat
+          test "$(git diff --cached --name-only | wc -l)" -eq 6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pre-commit
+      - name: Verify unchanged native kernel
+        run: |
+          git diff --cached --exit-code -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+          cd coverage
+          python3 ../apps/predbat/verify_kernel_binary.py ../apps/predbat/prediction_kernel_lib_x86_64.so
+      - name: Targeted currency and solar checks
+        env:
+          PREDBAT_KERNEL_REQUIRED: '1'
+        run: |
+          set -o pipefail
+          cd coverage
+          ./run_all --test currency_calibration --test currency_scale --test solcast --test plan_execute_split --test kernel_parity --test execute 2>&1 | tee /tmp/integration-targeted.log
+      - name: Quick regression suite
+        env:
+          PREDBAT_KERNEL_REQUIRED: '1'
+        run: |
+          set -o pipefail
+          cd coverage
+          ./run_all --quick --jobs 4 2>&1 | tee /tmp/integration-quick.log
+      - name: Upstream checks
+        run: |
+          set -o pipefail
+          pre-commit run --all-files 2>&1 | tee /tmp/integration-quality.log
+          git diff --exit-code
+      - name: Publish only checked source changes
+        run: |
+          git diff --cached --check
+          test "$(git diff --cached --name-only | wc -l)" -eq 6
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "fix(solar): retain reviewed live PV scaling for deployment"
+          git push origin HEAD:refs/heads/feature/currency-scale-v10.1.0-final
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integration-logs
+          path: /tmp/integration-*.log
