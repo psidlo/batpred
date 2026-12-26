@@ -1,0 +1,105 @@
+name: Currency calibration v2 impact review
+on:
+  push:
+    branches: [ci/6221-calibration-v2-impact]
+permissions:
+  contents: read
+jobs:
+  impact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch reference patch
+        run: |
+          git fetch origin refs/heads/review/6221-currency-calibration:refs/remotes/origin/calibration-reference
+          git diff 0f94dccc543148bc60503798cace0259890bff53 origin/calibration-reference -- '*.py' '*.cpp' '*.md' > /tmp/calibration-reference.diff
+          git diff --stat 0f94dccc543148bc60503798cace0259890bff53 origin/calibration-reference
+      - name: Index clean upstream
+        run: |
+          npm install -g gitnexus@1.6.12
+          gitnexus analyze --index_only > /tmp/gitnexus-index.log 2>&1 || { cat /tmp/gitnexus-index.log; exit 1; }
+          cat /tmp/gitnexus-index.log
+      - name: Run GitNexus impact on changed symbols
+        run: |
+          python3 - <<'PY'
+          import ast, json, os, re, subprocess, sys
+          old = '0f94dccc543148bc60503798cace0259890bff53'
+          new = 'origin/calibration-reference'
+          diff = subprocess.check_output(['git', 'diff', '--unified=0', old, new, '--', '*.py', '*.cpp'], text=True)
+          targets = set()
+          path = None
+          for line in diff.splitlines():
+              if line.startswith('diff --git '):
+                  path = line.split(' b/', 1)[1]
+              if not line.startswith('@@ ') or not path:
+                  continue
+              m = re.match(r'@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@\s*(.*)', line)
+              if not m:
+                  continue
+              first, count = int(m[1]), int(m[2] or 1)
+              if path.endswith('.py'):
+                  try:
+                      original = subprocess.check_output(['git','show',f'{old}:{path}'],text=True,stderr=subprocess.DEVNULL)
+                      current = open(path).read()
+                      current_names = {n.name for n in ast.walk(ast.parse(current)) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))}
+                      nodes = [n for n in ast.walk(ast.parse(original)) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)) and n.lineno <= first + max(count-1,0) and n.end_lineno >= first and n.name in current_names]
+                      fn = [n for n in nodes if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))]
+                      for n in fn or nodes:
+                          targets.add((path,n.name))
+                  except (subprocess.CalledProcessError,FileNotFoundError):
+                      pass
+              else:
+                  match = re.search(r'([A-Za-z_][A-Za-z_0-9]*)\s*\(',m[3])
+                  if match:
+                      targets.add((path,match[1]))
+                  elif 'PkContext' in m[3]:
+                      targets.add((path,'PkContext'))
+          targets.add(('apps/predbat/prediction_kernel.py','PkContext'))
+          print('Impact targets:',json.dumps(sorted(targets)),flush=True)
+          p = subprocess.Popen(['gitnexus','mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          counter = 0
+          def request(method,params=None):
+              global counter
+              counter += 1
+              message={'jsonrpc':'2.0','id':counter,'method':method,'params':params or {}}
+              p.stdin.write(json.dumps(message)+'\n');p.stdin.flush()
+              while True:
+                  line=p.stdout.readline()
+                  if not line:
+                      raise RuntimeError('MCP ended without response')
+                  try: response=json.loads(line)
+                  except ValueError: continue
+                  if response.get('id')==counter:
+                      return response
+          try:
+              print('initialize',request('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'predbat-impact-check','version':'1'}}),flush=True)
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
+              listed=request('tools/list')
+              impact=next(t for t in listed['result']['tools'] if t['name']=='impact')
+              schema=impact['inputSchema']['properties']
+              print('impact schema',json.dumps(schema),flush=True)
+              for path,name in sorted(targets):
+                  args={'target':name,'direction':'upstream'}
+                  if 'repo' in schema: args['repo']='batpred'
+                  if 'file_path' in schema: args['file_path']=path
+                  if 'filePath' in schema: args['filePath']=path
+                  result=request('tools/call',{'name':'impact','arguments':args})
+                  print('IMPACT',path,name,json.dumps(result),flush=True)
+          finally:
+              p.terminate()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-patch
+          path: |
+            /tmp/calibration-reference.diff
+            /tmp/gitnexus-index.log
