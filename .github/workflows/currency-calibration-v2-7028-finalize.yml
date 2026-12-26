@@ -1,0 +1,91 @@
+name: Finalize checked currency calibration draft
+on:
+  push:
+    branches: [ci/currency-calibration-v2-7028-finalize]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  wait_for_validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require successful validation
+        run: |
+          set -euo pipefail
+          while true; do
+            result=$(gh api repos/psidlo/batpred/actions/runs/51973300095)
+            status=$(jq -r .status <<< "$result")
+            conclusion=$(jq -r .conclusion <<< "$result")
+            echo "Validation: $status $conclusion"
+            if [[ "$status" == completed ]]; then
+              [[ "$conclusion" == success ]]
+              break
+            fi
+            sleep 30
+          done
+  finalize_draft:
+    needs: wait_for_validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify validation and original draft
+        run: |
+          set -euo pipefail
+          gh api repos/psidlo/batpred/pulls/13 > /tmp/pr.json
+          gh api repos/psidlo/batpred/actions/jobs/160692900902/logs > /tmp/regression.log
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          p = json.loads(Path('/tmp/pr.json').read_text())
+          assert p['draft'] and p['state']=='open'
+          assert p['head']['sha']=='a202fdc5a9e0b4557e929f6b601655cff7ce1621' and p['base']['sha']=='c929f0344cfde25d36ab73666d9f4ba22e7b4355'
+          assert p['head']['ref']=='review/6221-currency-calibration-v2' and p['base']['ref']=='review/6221-base-v2'
+          assert p['body']=="### Why this matters\n\nPredbat supports tariffs in local minor currency units, but several built-in planning thresholds, penalties and rounding rules were chosen for pence. For example, with `currency_scale: 29`, a built-in 0.1p margin should be 2.9 haléř. Otherwise, economically equivalent tariffs can lead to different charge and export decisions simply because of their units.\n\n### What changes\n\n- Calibrate built-in monetary margins, battery valuation floors, plan scoring and monetary precision using the existing `currency_scale`, including the missing gas-price fallback for smart iBoost.\n- Apply equivalent rules in Python and the native prediction kernel, including manual SoC penalties.\n- Keep input tariffs, configured and saved monetary values, and physical energy, power and SoC quantities unchanged. The default scale of 1 is intended to retain existing behaviour. This is not currency conversion.\n\nThis completes the proposed split of springfall2008/batpred#6221, following the merged tariff ordering and monetary input controls changes (springfall2008/batpred#6726 and springfall2008/batpred#6727).\n\n### Validation\n\n**Latest upstream compatibility check (26 December 2026).** The candidate was reapplied without conflicts to upstream `main` at `c929f0344cfde25d36ab73666d9f4ba22e7b4355`, producing commit `a202fdc5a9e0b4557e929f6b601655cff7ce1621`. [Final GitHub Actions validation](https://github.com/psidlo/batpred/actions/runs/51970799251) passed: 567 quick-suite tests (8 slow tests skipped), all seven focused test groups (currency calibration, currency scale, kernel parity, plan tie-break, rate bands, spot-rate fetching and Compare), native Linux x86-64 kernel verification with native execution required, and all upstream pre-commit hooks. GitNexus staged change detection completed (42 changed symbols, 12 affected processes; high risk classification reflecting core planner changes). The rebased patch retains the same 18 files and per-file change counts, and its native kernel source, wrapper and binaries are identical to the previously reviewed candidate.\n\n**Previous candidate validation.** [Original GitHub Actions validation](https://github.com/psidlo/batpred/actions/runs/51926270251) validated commit `bde6541638a5bb96759db912c9f9d1b7e56c01cf` from upstream `main` at `d0bc9361`.\n\n- Full quick suite: 566 passed, no failures, 8 slow tests skipped. All upstream pre-commit hooks passed.\n- New regressions compare actual optimisation results and candidate counts for equivalent tariffs at scales 1, 8.5 and 29, including zero and negative prices. They also cover manual SoC bounds, monetary rounding, automatic price thresholds and incomplete gas tariffs.\n- Focused currency, tariff ordering, Python/native parity, metric, manual SoC, execute and Compare tests passed with the native kernel required.\n- All six kernel libraries cross-built; the Linux x86-64 binary was verified and exercised in regression tests. Other architectures were cross-built, not runtime-tested. Maintainers can reproduce the binaries using `build_kernel_cross.sh`.\n- [Impact analysis](https://github.com/psidlo/batpred/actions/runs/51925473330) and staged change detection completed. The change reaches core planner scoring and optimisation, so the regression coverage is important.\n\nThe calibration approach is used in a running Czech Home Assistant installation. The deployment branch contains the previously validated candidate plus a separate PV forecast fix; the updated PR itself is kept independent. The following benchmark and offline replay were performed against the previous upstream base and candidate, not the rebased commit. A repeated [synthetic optimisation benchmark](https://github.com/psidlo/batpred/actions/runs/51930334294) compared the exact upstream base and candidate with the native kernel, four six-hour price scenarios and five measured runs per scenario/scale. At scale 1, all tested charge/export decisions, candidate counts and normalized metrics matched upstream. At scale 29, candidate decisions and normalized metrics matched scale 1, with unchanged candidate counts. The sum of per-scenario median timings was approximately 1.5% higher at scale 1 and 6.6% higher at scale 29 than upstream at the same scale; timings were only 0.6–2.1 ms per scenario, so this is a small-scenario microbenchmark, not a whole-plan or production performance claim. A separate offline replay of one 48-hour historical planning scenario used identical captured inputs at scale 29 and monetary-equivalent inputs at scale 1, with the actual planner and native optimisation active. The candidate produced identical charge/discharge decisions and normalized objective at both scales (within floating-point roundoff). Upstream changed the timing of two charge targets between scales despite essentially unchanged nominal forecast cost. The previous and new deployment branches also matched the candidate's decisions at scale 29. One warm-up and three measured whole-plan runs per case showed no observed slowdown in this scenario (roughly 0.84–0.89 s across all six cases). This is one local historical replay, not an exhaustive performance or savings claim; the private fixture is not published, live HA/inverter execution and PV ingestion are outside its scope.\n\n## Contribution terms\n\n- [ ] I agree that this contribution is made under clause 8 of the Predbat licence (License.md), and that it is my own work or I have the right to submit it.", 'PR body was changed; refusing to overwrite'
+          log = Path('/tmp/regression.log').read_text()
+          counts = re.findall(r'Running (\d+) test\(s\) in 4 workers', log)
+          assert len(counts)==1, counts
+          assert 'All tests passed in 4 workers' in log
+          assert not re.search(r'All tests passed in 4 workers \([^\n]*slow tests skipped', log)
+          assert len(re.findall(r'PASS 7028 scale=(?:1|29) ', log))==12
+          for group in ('balance_sim_matrix','replay_roundtrip_day','plan_preclip','annual_integration','load_ml','ml_training_perf','gecloud_budget_harness','gecloud_api_budget'):
+              assert re.search(r'\b'+group+r': PASSED\b', log), group
+          body="### Why this matters\n\nPredbat supports tariffs in local minor currency units, but several built-in planning thresholds, penalties and rounding rules were chosen for pence. For example, with `currency_scale: 29`, a built-in 0.1p margin should be 2.9 haléř. Otherwise, economically equivalent tariffs can lead to different charge and export decisions simply because of their units.\n\n### What changes\n\n- Calibrate built-in monetary margins, battery valuation floors, plan scoring and monetary precision using the existing `currency_scale`, including the smart iBoost gas-price fallback.\n- Apply equivalent rules in Python and the native prediction kernel, including manual SoC penalties.\n- Keep input tariffs, configured and saved monetary values, and physical energy, power and SoC quantities unchanged. The default scale of 1 is intended to retain existing behaviour. This is not currency conversion.\n\nThis completes the proposed split of springfall2008/batpred#6221, following the merged tariff ordering and monetary input controls changes (springfall2008/batpred#6726 and springfall2008/batpred#6727).\n\n### Validation\n\n- [Full regression and pre-commit validation](https://github.com/psidlo/batpred/actions/runs/51973300095) against upstream `41347618`: {{FULL_COUNT}} test groups passed, including all eight slow groups. Focused tests cover equivalent tariffs at scales 1, 8.5 and 29, negative and zero prices, and #7028's current-slot charge hedge at scales 1 and 29.\n- Python/native parity passed with the native kernel required. All six libraries were cross-built; Linux x86-64 was runtime-tested (other architectures were not). [Build evidence](https://github.com/psidlo/batpred/actions/runs/51926270251).\n- [Synthetic benchmark](https://github.com/psidlo/batpred/actions/runs/51930334294) on the previous candidate: scale 1 matched upstream; scale 29 matched scale 1 for decisions, normalized metrics and candidate counts. Small-scenario median timings were approximately +1.5% and +6.6% versus upstream at scales 1 and 29, respectively.\n- One private 48-hour historical replay of the previous candidate reproduced identical charge/discharge decisions and normalized objective at scales 1 and 29. Upstream changed two charge targets between scales. Whole-plan timings showed no observed slowdown in that scenario. The calibration is in use in a Czech Home Assistant installation; the replay is not a general savings or performance claim.\n\n## Contribution terms\n\n- [ ] I agree that this contribution is made under clause 8 of the Predbat licence (License.md), and that it is my own work or I have the right to submit it."
+          Path('/tmp/new-body.txt').write_text(body.replace('{{FULL_COUNT}}', counts[0]))
+          print('Verified full suite:', counts[0], 'all 8 slow groups, 12 compatibility scenarios')
+          PY
+      - name: Publish only exact checked candidate and update draft
+        run: |
+          set -euo pipefail
+          old_base=c929f0344cfde25d36ab73666d9f4ba22e7b4355
+          old_head=a202fdc5a9e0b4557e929f6b601655cff7ce1621
+          new_base=41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git fetch origin refs/heads/review/6221-currency-calibration-v2-7028-checked:refs/remotes/origin/checked-head refs/heads/review/6221-base-v2-7028-checked:refs/remotes/origin/checked-base
+          new_head=$(git rev-parse refs/remotes/origin/checked-head)
+          [[ $(git rev-parse refs/remotes/origin/checked-base) == "$new_base" ]]
+          [[ $(git rev-parse "$new_head^") == "$new_base" ]]
+          [[ $(git rev-list --count "$new_base..$new_head") == 1 ]]
+          diff <(git diff --numstat "$old_base" "$old_head") <(git diff --numstat "$new_base" "$new_head")
+          git diff --exit-code "$old_head" "$new_head" -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+          git diff --check "$new_base" "$new_head"
+          git push --atomic --force-with-lease=refs/heads/review/6221-base-v2:$old_base --force-with-lease=refs/heads/review/6221-currency-calibration-v2:$old_head origin "$new_base:refs/heads/review/6221-base-v2" "$new_head:refs/heads/review/6221-currency-calibration-v2"
+          gh api --method PATCH repos/psidlo/batpred/pulls/13 -f body="$(cat /tmp/new-body.txt)" > /tmp/updated.json
+          jq -e --arg head "$new_head" --arg base "$new_base" '.draft and .head.sha == $head and .base.sha == $base and .changed_files == 18 and .commits == 1' /tmp/updated.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p=json.loads(Path('/tmp/updated.json').read_text())
+          assert p['body']==Path('/tmp/new-body.txt').read_text().rstrip('\n')
+          print('Updated draft #13:', p['html_url'], p['head']['sha'])
+          PY
