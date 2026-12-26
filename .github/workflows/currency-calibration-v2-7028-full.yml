@@ -1,0 +1,245 @@
+name: Currency calibration 7028 and full suite
+on:
+  push:
+    branches: [ci/currency-calibration-v2-7028-full]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a202fdc5a9e0b4557e929f6b601655cff7ce1621
+          fetch-depth: 0
+      - name: Fetch and pin upstream
+        run: |
+          git fetch https://github.com/springfall2008/batpred.git 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git checkout --detach 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git merge-base --is-ancestor c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD
+          git diff --exit-code c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Index clean upstream
+        run: |
+          npm install -g gitnexus@1.6.12
+          gitnexus analyze --index-only > /tmp/gitnexus-index.log 2>&1 || { cat /tmp/gitnexus-index.log; exit 1; }
+      - name: Apply exact previously reviewed change
+        run: |
+          set -o pipefail
+          git cherry-pick --no-commit a202fdc5a9e0b4557e929f6b601655cff7ce1621 2>&1 | tee /tmp/rebase-apply.log
+          git diff --cached --check
+          git diff --cached --stat
+          diff <(git diff --name-only c929f0344cfde25d36ab73666d9f4ba22e7b4355 a202fdc5a9e0b4557e929f6b601655cff7ce1621 | sort) <(git diff --cached --name-only | sort)
+          git diff --cached --exit-code a202fdc5a9e0b4557e929f6b601655cff7ce1621 -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+      - name: Detect changed symbols before publishing
+        run: |
+          set -o pipefail
+          python3 - <<'PY' | tee /tmp/rebase-scope.log
+          import json, subprocess
+          p=subprocess.Popen(['gitnexus','mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          counter=0
+          def request(method,params=None):
+              global counter
+              counter+=1
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','id':counter,'method':method,'params':params or {}})+'\n');p.stdin.flush()
+              while True:
+                  line=p.stdout.readline()
+                  if not line: raise RuntimeError('MCP ended without response')
+                  try: response=json.loads(line)
+                  except ValueError: continue
+                  if response.get('id')==counter: return response
+          try:
+              result=request('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'predbat-upstream-check','version':'1'}})
+              assert 'result' in result,result
+              p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
+              listing=request('tools/list')
+              tool=next(t for t in listing['result']['tools'] if t['name']=='detect_changes')
+              args={'scope':'staged'}
+              if 'repo' in tool['inputSchema']['properties']: args['repo']='batpred'
+              result=request('tools/call',{'name':'detect_changes','arguments':args})
+              print('DETECT_CHANGES',json.dumps(result),flush=True)
+              assert 'error' not in result and not result.get('result',{}).get('isError'),result
+              assert not any('"error"' in c.get('text','') for c in result.get('result',{}).get('content',[])),result
+          finally:
+              p.terminate()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: final-7028-scope
+          path: /tmp/rebase-*.log
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a202fdc5a9e0b4557e929f6b601655cff7ce1621
+          fetch-depth: 0
+      - name: Fetch and pin upstream
+        run: |
+          git fetch https://github.com/springfall2008/batpred.git 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git checkout --detach 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git merge-base --is-ancestor c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD
+          git diff --exit-code c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Apply exact previously reviewed change
+        run: |
+          set -o pipefail
+          git cherry-pick --no-commit a202fdc5a9e0b4557e929f6b601655cff7ce1621 2>&1 | tee /tmp/rebase-apply.log
+          git diff --cached --check
+          git diff --cached --stat
+          diff <(git diff --name-only c929f0344cfde25d36ab73666d9f4ba22e7b4355 a202fdc5a9e0b4557e929f6b601655cff7ce1621 | sort) <(git diff --cached --name-only | sort)
+          git diff --cached --exit-code a202fdc5a9e0b4557e929f6b601655cff7ce1621 -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify native kernel and regressions
+        env:
+          PREDBAT_KERNEL_REQUIRED: '1'
+        run: |
+          set -o pipefail
+          cd coverage
+          python3 ../apps/predbat/verify_kernel_binary.py ../apps/predbat/prediction_kernel_lib_x86_64.so
+          ./run_all --test currency_calibration --test currency_scale --test kernel_parity --test plan_tiebreak --test rate_band --test fetch_spot_rates --test compare --test prune_dead_slots 2>&1 | tee /tmp/rebase-targeted.log
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('../apps/predbat/tests/test_prune_dead_slots.py')
+          s = p.read_text()
+          hook = '    failed |= test_prune_keeps_current_charge_hedge(my_predbat)'
+          assert s.count(hook) == 1
+          s = s.replace(hook, hook + '\n    failed |= test_currency_hedge_7028(my_predbat)')
+          p.write_text(s + '''
+
+          def test_currency_hedge_7028(my_predbat):
+              # CI-only test of scaled monetary epsilon and unscaled physical thresholds.
+              saved_scale = my_predbat.currency_scale
+              saved_weight = my_predbat.pv_metric90_weight
+              try:
+                  for scale in (1, 29):
+                      for label, start, delta, rise, expected in (
+                          ("current above money epsilon", 705, 0.03, 0.02, 9.5),
+                          ("current below money epsilon", 705, 0.01, 0.02, 0),
+                          ("current below physical epsilon", 705, 0.03, 0.005, 0),
+                          ("current substantial charge", 705, 2.0, 0.6, 9.5),
+                          ("current hold only", 705, 2.0, 0.0, 0),
+                          ("future charge", 725, 2.0, 0.6, 0),
+                      ):
+                          setup(my_predbat)
+                          my_predbat.currency_scale = scale
+                          my_predbat.pv_metric90_weight = 0.15
+                          my_predbat.charge_window_best = [make_window(start, start + 30)]
+                          my_predbat.charge_limit_best = [9.5]
+                          a, b = ((9.5,), ()), ((0,), ())
+                          nominal = {a: 100 * scale, b: 100 * scale}
+                          blended = {a: 100 * scale, b: (100 + delta) * scale}
+                          flat = {0: 4.4, 5: 4.4, 15: 4.4, 30: 4.4, 35: 4.4}
+                          rising = {0: 4.4, 5: 4.4, 15: 4.4 + rise, 30: 4.4 + rise, 35: 4.4 + rise}
+                          install_metric_stub(my_predbat, nominal, default=100 * scale, blended=blended, soc={a: flat, b: flat})
+                          install_scenario_soc_stub(my_predbat, {(int(PV_SCENARIO_PV10), (9.5,)): rising, (int(PV_SCENARIO_PV10), (0,)): flat, (int(PV_SCENARIO_PV90), (9.5,)): flat, (int(PV_SCENARIO_PV90), (0,)): flat})
+                          try:
+                              my_predbat.prune_dead_plan_slots()
+                              actual = my_predbat.charge_limit_best[0]
+                              assert actual == expected, (scale, label, actual, expected)
+                              print("PASS 7028 scale={} {}".format(scale, label))
+                          finally:
+                              restore_metric(my_predbat)
+                              del my_predbat.run_prediction
+              finally:
+                  my_predbat.currency_scale = saved_scale
+                  my_predbat.pv_metric90_weight = saved_weight
+              return False
+          ''')
+          PY
+          ./run_all --test prune_dead_slots 2>&1 | tee /tmp/rebase-7028-scale.log
+          git restore --worktree -- ../apps/predbat/tests/test_prune_dead_slots.py
+          git diff --exit-code
+          ./run_all --jobs 4 2>&1 | tee /tmp/rebase-full.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: final-7028-regression
+          path: /tmp/rebase-*.log
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a202fdc5a9e0b4557e929f6b601655cff7ce1621
+          fetch-depth: 0
+      - name: Fetch and pin upstream
+        run: |
+          git fetch https://github.com/springfall2008/batpred.git 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git checkout --detach 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git merge-base --is-ancestor c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD
+          git diff --exit-code c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Apply exact previously reviewed change
+        run: |
+          set -o pipefail
+          git cherry-pick --no-commit a202fdc5a9e0b4557e929f6b601655cff7ce1621 2>&1 | tee /tmp/rebase-apply.log
+          git diff --cached --check
+          git diff --cached --stat
+          diff <(git diff --name-only c929f0344cfde25d36ab73666d9f4ba22e7b4355 a202fdc5a9e0b4557e929f6b601655cff7ce1621 | sort) <(git diff --cached --name-only | sort)
+          git diff --cached --exit-code a202fdc5a9e0b4557e929f6b601655cff7ce1621 -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pre-commit
+      - name: Run upstream pre-commit checks
+        run: |
+          set -o pipefail
+          pre-commit run --all-files 2>&1 | tee /tmp/rebase-quality.log
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: final-7028-quality
+          path: /tmp/rebase-*.log
+  publish:
+    needs: [scope, regression, quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a202fdc5a9e0b4557e929f6b601655cff7ce1621
+          fetch-depth: 0
+      - name: Fetch and pin upstream
+        run: |
+          git fetch https://github.com/springfall2008/batpred.git 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git checkout --detach 41347618d7e02d562a0b8ce1031ef3700258f7c8
+          git merge-base --is-ancestor c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD
+          git diff --exit-code c929f0344cfde25d36ab73666d9f4ba22e7b4355 HEAD -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Apply exact previously reviewed change
+        run: |
+          set -o pipefail
+          git cherry-pick --no-commit a202fdc5a9e0b4557e929f6b601655cff7ce1621 2>&1 | tee /tmp/rebase-apply.log
+          git diff --cached --check
+          git diff --cached --stat
+          diff <(git diff --name-only c929f0344cfde25d36ab73666d9f4ba22e7b4355 a202fdc5a9e0b4557e929f6b601655cff7ce1621 | sort) <(git diff --cached --name-only | sort)
+          git diff --cached --exit-code a202fdc5a9e0b4557e929f6b601655cff7ce1621 -- apps/predbat/prediction_kernel.py apps/predbat/prediction_kernel.cpp 'apps/predbat/prediction_kernel_lib_*.so'
+      - name: Publish checked candidate on isolated review branch
+        run: |
+          git commit -C a202fdc5a9e0b4557e929f6b601655cff7ce1621
+          git push origin HEAD:refs/heads/review/6221-currency-calibration-v2-7028-checked
+          git push origin 41347618d7e02d562a0b8ce1031ef3700258f7c8:refs/heads/review/6221-base-v2-7028-checked
