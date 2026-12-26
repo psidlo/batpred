@@ -1,0 +1,98 @@
+name: Currency calibration planner benchmark
+on:
+  push:
+    branches: [ci/currency-calibration-v2-benchmark]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bde6541638a5bb96759db912c9f9d1b7e56c01cf
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Prepare exact base and candidate
+        run: |
+          git worktree add --detach /tmp/base d0bc9361cd49c1ea7825487017581b80c76a6c3d
+          git worktree add --detach /tmp/candidate bde6541638a5bb96759db912c9f9d1b7e56c01cf
+          # Identical public scenario driver for both trees; this import is only
+          # needed by the unused rounding unit test, not the scenario runner.
+          sed '/^from currency import round_currency$/d' apps/predbat/tests/test_currency_calibration.py > /tmp/benchmark_fixture.py
+          for variant in base candidate; do
+            (cd /tmp/$variant/coverage && python ../apps/predbat/verify_kernel_binary.py ../apps/predbat/prediction_kernel_lib_x86_64.so)
+          done
+      - name: Compare repeated planning runs with native kernel
+        env:
+          PREDBAT_KERNEL_REQUIRED: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          cat > /tmp/benchmark.py <<'PY'
+          import contextlib, json, os, sys, time
+          from unittest.mock import patch
+          from benchmark_fixture import run_currency_planner
+          from plan import Plan
+          import prediction_kernel
+          scale = float(sys.argv[1])
+          cases = [(2, 30), (-2, 0), (0, 0), (12, 12)]
+          results = []
+          original = Plan.optimise_charge_limit_price_threads
+          elapsed = []
+          def timed(self, *args, **kwargs):
+              start = time.perf_counter()
+              try:
+                  return original(self, *args, **kwargs)
+              finally:
+                  elapsed.append(time.perf_counter() - start)
+          with open(os.environ['BENCH_LOG'], 'a') as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), patch.object(Plan, 'optimise_charge_limit_price_threads', timed):
+              for pair in cases:
+                  elapsed.clear()
+                  result, counts = run_currency_planner(scale, pair)
+                  assert prediction_kernel.KERNEL_LIB is not None, 'native kernel not loaded'
+                  assert elapsed
+                  results.append({'pair': pair, 'scale': scale, 'seconds': sum(elapsed), 'counts': counts,
+                                  'charge': result[0], 'export': result[1], 'metric_normalized': result[2] / scale})
+          print(json.dumps(results))
+          PY
+          : > /tmp/benchmark-results.jsonl
+          for repeat in 0 1 2 3 4 5; do
+            # Alternate execution order to reduce systematic runner drift.
+            if [ $((repeat % 2)) -eq 0 ]; then order="base:1 candidate:1 base:29 candidate:29"; else order="candidate:29 base:29 candidate:1 base:1"; fi
+            for item in $order; do
+              variant=${item%:*}
+              scale=${item#*:}
+              (cd /tmp/$variant/coverage && PYTHONPATH="/tmp/$variant/apps/predbat:/tmp" BENCH_LOG=/tmp/benchmark.log python /tmp/benchmark.py "$scale") > /tmp/sample.json
+              python - "$variant" "$repeat" <<'PY' >> /tmp/benchmark-results.jsonl
+          import json, sys
+          for row in json.load(open('/tmp/sample.json')):
+              row.update(variant=sys.argv[1], repeat=int(sys.argv[2]))
+              print(json.dumps(row))
+          PY
+            done
+          done
+          python - <<'PY' | tee /tmp/benchmark-summary.txt
+          import collections, json, statistics
+          rows=[json.loads(line) for line in open('/tmp/benchmark-results.jsonl')]
+          for case in sorted({tuple(r['pair']) for r in rows}):
+              print('Case', case)
+              for variant,scale in [('base',1),('candidate',1),('base',29),('candidate',29)]:
+                  selected=[r for r in rows if tuple(r['pair'])==case and r['variant']==variant and r['scale']==scale and r['repeat']>0]
+                  print(variant,scale,'median_s',round(statistics.median(r['seconds'] for r in selected),6),'candidate_counts',selected[0]['counts'],'charge',selected[0]['charge'],'export',selected[0]['export'],'metric',selected[0]['metric_normalized'])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark
+          path: |
+            /tmp/benchmark-results.jsonl
+            /tmp/benchmark-summary.txt
+            /tmp/benchmark.log
