@@ -19,6 +19,7 @@ call to the C++ prediction kernel, which is where the threading now lives.
 """
 
 from datetime import datetime, timedelta, timezone
+from currency import round_currency
 from const import (
     CHARGE_SOC_STEPS_MAX,
     CAR_CHARGING_NOW_POWER_W,
@@ -791,7 +792,7 @@ class Plan:
             period_start = (self.minutes_now // 30) * 30
             run_minute = self.minutes_now
             while self.io_adjusted.get(run_minute, False) and run_minute < self.minutes_now + self.forecast_minutes:
-                credit[run_minute] = IO_CONFIRMED_CREDIT / (1 + (run_minute - period_start) // 30)
+                credit[run_minute] = (IO_CONFIRMED_CREDIT * self.currency_scale) / (1 + (run_minute - period_start) // 30)
                 run_minute += 1
         self.io_confirmed_credit = credit
 
@@ -1539,7 +1540,7 @@ class Plan:
             export_enable = False
 
         # Most expensive first
-        all_prices = price_set[::] + [dp1(price_set[-1] - 1)]
+        all_prices = price_set[::] + [round_currency(price_set[-1] - self.currency_scale, self.currency_scale, 1)]
         if not quiet:
             self.log("All prices {}".format(all_prices))
             if region_start:
@@ -2476,7 +2477,7 @@ class Plan:
             return True
         if improvement >= 0 and fragmentation_new < fragmentation_prev:
             return True
-        if self.io_confirmed_tiebreak and improvement > 0 and cost_prev is not None and cost_new is not None and dp2(cost_new) <= dp2(cost_prev):
+        if self.io_confirmed_tiebreak and improvement > 0 and cost_prev is not None and cost_new is not None and round_currency(cost_new, self.currency_scale, 2) <= round_currency(cost_prev, self.currency_scale, 2):
             return True
         return False
 
@@ -2563,6 +2564,38 @@ class Plan:
         if preclip_new is not None and preclip_prev is not None:
             return preclip_new, preclip_prev
         return plan_new, plan_prev
+
+    def retain_best_plan(self, plan_prev, preclip_prev, preclip_new, debug_mode):
+        """Keep the incumbent plan unless the current best plan passes the replacement policy."""
+        if plan_prev is None or debug_mode:
+            return preclip_new
+
+        plan_new = (self.charge_limit_best, self.charge_window_best, self.export_window_best, self.export_limits_best)
+        score_new, score_prev = self.plan_scoring_pair(plan_new, plan_prev, preclip_new, preclip_prev)
+        metric_new, battery_value_new, cost_new, metric_keep_new, battery_cycle_new, final_carbon_g_new, import_kwh_new, export_kwh_new = self.run_prediction_metric(score_new[0], score_new[1], score_new[2], score_new[3], end_record=self.end_record)
+        metric_prev, battery_value_prev, cost_prev, metric_keep_prev, battery_cycle_prev, final_carbon_g_prev, import_kwh_prev, export_kwh_prev = self.run_prediction_metric(
+            score_prev[0], score_prev[1], score_prev[2], score_prev[3], end_record=self.end_record
+        )
+
+        self.log("Previous plan best metric is {} (cost {}) and new plan best metric is {} (cost {})".format(dp2(metric_prev), dp2(cost_prev), dp2(metric_new), dp2(cost_new)))
+        fragmentation_prev = self.plan_fragmentation(score_prev[1], score_prev[0], score_prev[2], score_prev[3])
+        fragmentation_new = self.plan_fragmentation(score_new[1], score_new[0], score_new[2], score_new[3])
+        if not self.should_replace_plan(metric_prev, metric_new, fragmentation_prev, fragmentation_new, cost_prev=cost_prev, cost_new=cost_new):
+            self.log("New plan metric is not significantly better (metric_min_improvement_plan {}) than previous plan, using previous plan".format(self.metric_min_improvement_plan))
+            self.charge_limit_best = plan_prev[0].copy()
+            self.charge_window_best = clone_windows(plan_prev[1])
+            self.export_window_best = clone_windows(plan_prev[2])
+            self.export_limits_best = plan_prev[3].copy()
+            return preclip_prev
+        if self.plan_replace_forced:
+            self.log("Octopus Intelligent dispatch was cancelled or withdrawn, so the previous plan was made at a rate that no longer applies - using new plan")
+        elif (metric_prev - metric_new) >= self.metric_min_improvement_plan:
+            self.log("New plan metric is significantly better from previous plan, using new plan")
+        elif fragmentation_new >= fragmentation_prev:
+            self.log("New plan costs no more and prefers the Intelligent dispatch run now in hand, using new plan")
+        else:
+            self.log("New plan is a cost-neutral improvement but less fragmented ({} vs {} segments), using new plan".format(fragmentation_new, fragmentation_prev))
+        return preclip_new
 
     @staticmethod
     def pv_series_signature(series):
@@ -2675,6 +2708,67 @@ class Plan:
                 state = dp2(exposure["potential_kwh"])
         self.dashboard_item(self.prefix + ".clip_exposure", state=state, attributes=attributes)
 
+    def optimise_best_windows_once(self, metric, metric_keep, debug_mode):
+        """
+        Run one best-window optimisation pass and return its pre-clip snapshot.
+        """
+        self.optimise_all_windows(metric, metric_keep, debug_mode)
+        self.update_target_values()
+        self.charge_limit_best, self.charge_window_best = remove_intersecting_windows(
+            self.charge_limit_best,
+            self.charge_window_best,
+            self.export_limits_best,
+            self.export_window_best,
+            self.export_charge_slot_minutes(),
+        )
+
+        preclip_plan = (self.charge_limit_best.copy(), clone_windows(self.charge_window_best), clone_windows(self.export_window_best), self.export_limits_best.copy())
+
+        # Drop slots that do nothing in the central forecast after preserving the scoring snapshot.
+        self.prune_dead_plan_slots()
+
+        if self.calculate_best_export and self.export_window_best:
+            self.export_limits_best, self.export_window_best = self.discard_unused_export_slots(self.export_limits_best, self.export_window_best)
+            if self.export_window_best:
+                self.run_prediction(self.charge_limit_best, self.charge_window_best, self.export_window_best, self.export_limits_best, False, end_record=self.end_record)
+                record_export_windows = max(self.max_charge_windows(self.end_record + self.minutes_now, self.export_window_best), 1)
+                self.export_window_best, self.export_limits_best = self.clip_export_slots(self.minutes_now, self.predict_soc, self.export_window_best, self.export_limits_best, record_export_windows, PREDICT_STEP)
+                self.export_limits_best, self.export_window_best = self.discard_unused_export_slots(self.export_limits_best, self.export_window_best)
+                # Keep upstream's export-step merging in both optimisation passes.
+                self.merge_export_staircase()
+            self.log("Export windows filtered {}".format(self.window_as_text(self.export_window_best, self.export_limits_best)))
+
+        if self.calculate_best_charge and self.charge_window_best:
+            self.run_prediction(self.charge_limit_best, self.charge_window_best, self.export_window_best, self.export_limits_best, False, end_record=self.end_record)
+            self.log("Raw charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
+            if self.set_charge_window:
+                self.charge_limit_best, self.charge_window_best = self.discard_unused_charge_slots(self.charge_limit_best, self.charge_window_best, self.reserve)
+            record_charge_windows = max(self.max_charge_windows(self.end_record + self.minutes_now, self.charge_window_best), 1)
+            self.log("Unclipped charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
+            self.charge_window_best, self.charge_limit_best = self.clip_charge_slots(self.minutes_now, self.predict_soc, self.charge_window_best, self.charge_limit_best, record_charge_windows, PREDICT_STEP)
+            if self.set_charge_window:
+                self.log("Unfiltered charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
+                self.charge_limit_best, self.charge_window_best = self.discard_unused_charge_slots(self.charge_limit_best, self.charge_window_best, self.reserve)
+                self.log("Filtered charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
+            else:
+                self.log("Unfiltered charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
+
+        return preclip_plan
+
+    def initialise_best_plan_windows(self):
+        """Seed a full optimisation from the original candidate windows, before any pruning or merging."""
+        if self.low_rates and self.calculate_best_charge and self.set_charge_window:
+            self.charge_window_best = clone_windows(self.low_rates)
+        else:
+            self.charge_window_best = clone_windows(self.charge_window)
+        if self.calculate_best_export and self.set_export_window:
+            self.export_window_best = clone_windows(self.high_export_rates)
+        else:
+            self.export_window_best = clone_windows(self.export_window)
+        self.prefill_charge_limit_best()
+        self.export_limits_best = [pack_export_limit(EXPORT_MODE_IDLE) for _ in self.export_window_best]
+        self.end_record = self.forecast_minutes
+
     def calculate_plan(self, recompute=True, debug_mode=False, publish=True):
         """
         Calculate the new plan (best)
@@ -2739,28 +2833,10 @@ class Plan:
                 self.log("Recompute, previous plan is invalid...")
 
             self.plan_valid = False  # In case of crash, plan is now invalid
+            if publish:
+                metrics().plan_valid.set(0)
 
-            # Calculate best charge windows
-            if self.low_rates and self.calculate_best_charge and self.set_charge_window:
-                # If we are using calculated windows directly then save them
-                self.charge_window_best = clone_windows(self.low_rates)
-            else:
-                # Default best charge window as this one
-                self.charge_window_best = clone_windows(self.charge_window)
-
-            # Calculate best export windows
-            if self.calculate_best_export and self.set_export_window:
-                self.export_window_best = clone_windows(self.high_export_rates)
-            else:
-                self.export_window_best = clone_windows(self.export_window)
-
-            # Pre-fill best charge limit with the current charge limit
-            self.prefill_charge_limit_best()
-
-            # Pre-fill best export enable with Off
-            self.export_limits_best = [pack_export_limit(EXPORT_MODE_IDLE) for i in range(len(self.export_window_best))]
-
-            self.end_record = self.forecast_minutes
+            self.initialise_best_plan_windows()
         # Show best windows
         self.log("Best charge window {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max))))
         self.log("Best export window {}".format(self.window_as_text(self.export_window_best, self.export_limits_best)))
@@ -2794,6 +2870,8 @@ class Plan:
             )
         if load_scaling10 != self.load_scaling10:
             self.log("Warn: load_scaling10 {} is below load_scaling ({}) so the PV10 scenario would have less load than the central case - using {} for this plan".format(self.load_scaling10, self.load_scaling, load_scaling10))
+
+        load_adjust = self.manual_load_adjust.copy()
         load_minutes_step = self.step_data_history(
             self.load_minutes,
             self.minutes_now,
@@ -2805,7 +2883,7 @@ class Plan:
             load_forecast=self.load_forecast,
             load_scaling_dynamic=self.load_scaling_dynamic,
             cloud_factor=self.metric_load_divergence,
-            load_adjust=self.manual_load_adjust,
+            load_adjust=load_adjust,
             load_baseline=self.dynamic_load_baseline,
         )
         load_minutes_step10 = self.step_data_history(
@@ -2819,7 +2897,7 @@ class Plan:
             load_forecast=self.load_forecast,
             load_scaling_dynamic=self.load_scaling_dynamic,
             cloud_factor=min(self.metric_load_divergence + 0.5, 1.0) if self.metric_load_divergence else None,
-            load_adjust=self.manual_load_adjust,
+            load_adjust=load_adjust,
             load_baseline=self.dynamic_load_baseline,
         )
         # load_scaling90 is an ABSOLUTE multiplier of the historical load, exactly like load_scaling10
@@ -2841,7 +2919,7 @@ class Plan:
             load_forecast=self.load_forecast,
             load_scaling_dynamic=self.load_scaling_dynamic,
             cloud_factor=self.metric_load_divergence,
-            load_adjust=self.manual_load_adjust,
+            load_adjust=load_adjust,
             load_baseline=self.dynamic_load_baseline,
         )
         load_minutes_step = self.add_additional_load_to_step_data(load_minutes_step, self.house_load_additional_forecast_adjust)
@@ -2932,106 +3010,7 @@ class Plan:
             # Recomputing the plan
             self.log_option_best()
 
-            # Full plan
-            self.optimise_all_windows(metric, metric_keep, debug_mode)
-
-            # Update target values, will be refined via clipping
-            self.update_target_values()
-
-            # Remove charge windows that overlap with export windows
-            self.charge_limit_best, self.charge_window_best = remove_intersecting_windows(self.charge_limit_best, self.charge_window_best, self.export_limits_best, self.export_window_best, self.export_charge_slot_minutes())
-
-            # Snapshot the plan as optimised, before clipping adjusts the percentages for execution
-            preclip_new = (self.charge_limit_best.copy(), clone_windows(self.charge_window_best), clone_windows(self.export_window_best), self.export_limits_best.copy())
-
-            # Model-based clipping: drop slots that do nothing in the central forecast. Runs after the
-            # scoring snapshot so plan selection still compares plans as optimised (#4403).
-            self.prune_dead_plan_slots()
-
-            # Filter out any unused export windows
-            if self.calculate_best_export and self.export_window_best:
-                # Filter out the windows we disabled
-                self.export_limits_best, self.export_window_best = self.discard_unused_export_slots(self.export_limits_best, self.export_window_best)
-
-                # Clipping windows
-                if self.export_window_best:
-                    # Re-run prediction to get data for clipping
-                    (
-                        best_metric,
-                        import_kwh_battery,
-                        import_kwh_house,
-                        export_kwh,
-                        soc_min,
-                        soc,
-                        soc_min_minute,
-                        battery_cycle,
-                        metric_keep,
-                        final_iboost,
-                        final_carbon_g,
-                    ) = self.run_prediction(
-                        self.charge_limit_best,
-                        self.charge_window_best,
-                        self.export_window_best,
-                        self.export_limits_best,
-                        False,
-                        end_record=self.end_record,
-                    )
-
-                    # Work out record windows
-                    record_export_windows = max(self.max_charge_windows(self.end_record + self.minutes_now, self.export_window_best), 1)
-
-                    # Export slot clipping
-                    self.export_window_best, self.export_limits_best = self.clip_export_slots(self.minutes_now, self.predict_soc, self.export_window_best, self.export_limits_best, record_export_windows, PREDICT_STEP)
-
-                    # Filter out the windows we disabled during clipping
-                    self.export_limits_best, self.export_window_best = self.discard_unused_export_slots(self.export_limits_best, self.export_window_best)
-
-                    # Merge the per-slot steps the export floor pins into one export at the end target
-                    self.merge_export_staircase()
-                self.log("Export windows filtered {}".format(self.window_as_text(self.export_window_best, self.export_limits_best)))
-
-            # Filter out any unused charge slots
-            if self.calculate_best_charge and self.charge_window_best:
-                # Re-run prediction to get data for clipping
-                (
-                    best_metric,
-                    import_kwh_battery,
-                    import_kwh_house,
-                    export_kwh,
-                    soc_min,
-                    soc,
-                    soc_min_minute,
-                    battery_cycle,
-                    metric_keep,
-                    final_iboost,
-                    final_carbon_g,
-                ) = self.run_prediction(
-                    self.charge_limit_best,
-                    self.charge_window_best,
-                    self.export_window_best,
-                    self.export_limits_best,
-                    False,
-                    end_record=self.end_record,
-                )
-                self.log("Raw charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
-
-                # Initial charge slot filter
-                if self.set_charge_window:
-                    record_charge_windows = max(self.max_charge_windows(self.end_record + self.minutes_now, self.charge_window_best), 1)
-                    self.charge_limit_best, self.charge_window_best = self.discard_unused_charge_slots(self.charge_limit_best, self.charge_window_best, self.reserve)
-
-                # Charge slot clipping
-                record_charge_windows = max(self.max_charge_windows(self.end_record + self.minutes_now, self.charge_window_best), 1)
-                self.log("Unclipped charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
-                self.charge_window_best, self.charge_limit_best = self.clip_charge_slots(self.minutes_now, self.predict_soc, self.charge_window_best, self.charge_limit_best, record_charge_windows, PREDICT_STEP)
-
-                if self.set_charge_window:
-                    # Filter out the windows we disabled during clipping
-                    self.log("Unfiltered charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
-                    self.charge_limit_best, self.charge_window_best = self.discard_unused_charge_slots(self.charge_limit_best, self.charge_window_best, self.reserve)
-                    self.log("Filtered charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
-                else:
-                    self.log("Unfiltered charge windows {} reserve {}".format(self.window_as_text(self.charge_window_best, calc_percent_limit(self.charge_limit_best, self.soc_max)), self.reserve))
+            preclip_new = self.optimise_best_windows_once(metric, metric_keep, debug_mode)
 
             # Plan comparison
             if charge_window_best_prev is not None and not debug_mode and self.plan_made_by_version != self.running_version:
@@ -3042,39 +3021,11 @@ class Plan:
             elif charge_window_best_prev is not None and not debug_mode and self.exports_in_blocked_slot(export_window_best_prev, export_limits_best_prev):
                 # The new plan was built without these slots, so keeping the old one would export where it is now blocked (#3325)
                 self.log("Previous plan exports where import is cheaper than export after losses - using new plan")
-            elif charge_window_best_prev is not None and not debug_mode:
-                # Score the plans as optimised rather than as clipped - see plan_scoring_pair()
-                score_new, score_prev = self.plan_scoring_pair(
-                    (self.charge_limit_best, self.charge_window_best, self.export_window_best, self.export_limits_best),
-                    (charge_limit_best_prev, charge_window_best_prev, export_window_best_prev, export_limits_best_prev),
-                    preclip_new,
-                    preclip_prev,
-                )
-                metric, battery_value, cost, metric_keep, battery_cycle, final_carbon_g, import_kwh, export_kwh = self.run_prediction_metric(score_new[0], score_new[1], score_new[2], score_new[3], end_record=self.end_record)
-                metric_prev, battery_value_prev, cost_prev, metric_keep_prev, battery_cycle_prev, final_carbon_g_prev, import_kwh_prev, export_kwh_prev = self.run_prediction_metric(
-                    score_prev[0], score_prev[1], score_prev[2], score_prev[3], end_record=self.end_record
-                )
-
-                self.log("Previous plan best metric is {} (cost {}) and new plan best metric is {} (cost {})".format(dp2(metric_prev), dp2(cost_prev), dp2(metric), dp2(cost)))
-                fragmentation_prev = self.plan_fragmentation(score_prev[1], score_prev[0], score_prev[2], score_prev[3])
-                fragmentation_new = self.plan_fragmentation(score_new[1], score_new[0], score_new[2], score_new[3])
-                if not self.should_replace_plan(metric_prev, metric, fragmentation_prev, fragmentation_new, cost_prev=cost_prev, cost_new=cost):
-                    self.log("New plan metric is not significantly better (metric_min_improvement_plan {}) than previous plan, using previous plan".format(self.metric_min_improvement_plan))
-                    self.charge_window_best = clone_windows(charge_window_best_prev)
-                    self.charge_limit_best = charge_limit_best_prev.copy()
-                    self.export_window_best = clone_windows(export_window_best_prev)
-                    self.export_limits_best = export_limits_best_prev.copy()
-                    # Keeping the incumbent keeps its pre-clip snapshot too, so the next cycle still compares
-                    # like for like
-                    preclip_new = preclip_prev
-                elif self.plan_replace_forced:
-                    self.log("Octopus Intelligent dispatch was cancelled or withdrawn, so the previous plan was made at a rate that no longer applies - using new plan")
-                elif (metric_prev - metric) >= self.metric_min_improvement_plan:
-                    self.log("New plan metric is significantly better from previous plan, using new plan")
-                elif fragmentation_new >= fragmentation_prev:
-                    self.log("New plan costs no more and prefers the Intelligent dispatch run now in hand, using new plan")
-                else:
-                    self.log("New plan is a cost-neutral improvement but less fragmented ({} vs {} segments), using new plan".format(fragmentation_new, fragmentation_prev))
+            else:
+                plan_prev = None
+                if charge_window_best_prev is not None:
+                    plan_prev = (charge_limit_best_prev, charge_window_best_prev, export_window_best_prev, export_limits_best_prev)
+                preclip_new = self.retain_best_plan(plan_prev, preclip_prev, preclip_new, debug_mode)
 
             # Carry the pre-clip snapshot of whichever plan we kept into the next cycle
             self.plan_preclip = preclip_new
@@ -3085,15 +3036,51 @@ class Plan:
             # ...and a cancelled dispatch has had its one replan
             self.plan_replace_forced = False
 
-            # Plan is now valid
+        if self.calculate_best and recompute:
+            selection_committed = True
+            flexible_changed, load_minutes_step, load_minutes_step10, selected_load_adjust, selected_flexible = self.select_flexible_additional_loads(load_minutes_step, load_minutes_step10, pv_forecast_minute_step, pv_forecast_minute10_step)
+            if flexible_changed:
+                load_minutes_step90 = self.add_additional_load_to_step_data(load_minutes_step90, selected_load_adjust, allow_negative=True)
+                self.recap_car_slots_for_site_import(load_minutes_step)
+                cancel_threshold = self.car_cancel_export_rate()
+                cancel_slots = self.car_cancel_slots(threshold=cancel_threshold)
+                self.car_cancel_keys = frozenset((slot.car_n, slot.index) for slot in cancel_slots)
+                car_slots_model = self.car_charging_slots_model()
+                car_cancel = build_car_cancel_table(self, car_slots_model, cancel_slots, threshold=cancel_threshold)
+                self.load_minutes_step = load_minutes_step
+                self.load_minutes_step10 = load_minutes_step10
+                self.load_minutes_step90 = load_minutes_step90
+                self.prediction = Prediction(self, pv_forecast_minute_step, pv_forecast_minute10_step, load_minutes_step, load_minutes_step10, pv_forecast_minute90_step, load_minutes_step90, car_charging_slots=car_slots_model, car_cancel=car_cancel)
+                self.prediction.batch_threads = resolve_batch_threads(self.get_arg("threads", "auto"), available_cpu_count())
+            if flexible_changed:
+                self.log("Re-optimising plan after flexible additional load selection")
+                plan_prev = (self.charge_limit_best.copy(), clone_windows(self.charge_window_best), clone_windows(self.export_window_best), self.export_limits_best.copy())
+                preclip_prev = self.plan_preclip
+                self.initialise_best_plan_windows()
+                metric, import_kwh_battery, import_kwh_house, export_kwh, soc_min, soc, soc_min_minute, battery_cycle, metric_keep, final_iboost, final_carbon_g = self.run_prediction(
+                    self.charge_limit,
+                    self.charge_window,
+                    self.export_window,
+                    self.export_limits,
+                    False,
+                    end_record=self.end_record,
+                )
+                preclip_new = self.optimise_best_windows_once(metric, metric_keep, debug_mode)
+                self.plan_preclip = self.retain_best_plan(plan_prev, preclip_prev, preclip_new, debug_mode)
+            if publish and selected_flexible:
+                selection_committed = not self.update_pending and self.apply_flexible_additional_loads(selected_flexible)
+
+            # The plan is valid only after the load-aware pass and selection commit have completed.
             self.log("Plan valid is now true after recompute was {}".format(self.plan_valid))
-            if not self.update_pending:
+            if not self.update_pending and selection_committed:
                 self.plan_valid = True
-                metrics().plan_valid.set(1)
+                if publish:
+                    metrics().plan_valid.set(1)
             else:
-                self.log("Plan is not valid as update is pending, will re-compute on next run...")
+                self.log("Plan is not valid as an update or flexible selection is pending, will re-compute on next run...")
                 self.plan_valid = False
-                metrics().plan_valid.set(0)
+                if publish:
+                    metrics().plan_valid.set(0)
             self.plan_last_updated = self.now_utc
             self.plan_last_updated_minutes = self.minutes_now
 
@@ -3281,7 +3268,7 @@ class Plan:
         # The export tariff's own minimum, before any saving/Axle session - rate_export_min is scanned with them in
         export_min = self.rate_export_min if self.rate_export_min_base is None else self.rate_export_min_base
         rate_export_min = export_min * self.inverter_loss * self.battery_loss_discharge - self.metric_battery_cycle - rate_min
-        return max(rate_min, 1.0, rate_export_min)
+        return max(rate_min, self.currency_scale, rate_export_min)
 
     def compute_metric(self, end_record, soc, soc10, cost, cost10, final_iboost, final_iboost10, battery_cycle, metric_keep, final_carbon_g, import_kwh_battery, import_kwh_house, export_kwh, soc90=None, cost90=None, final_iboost90=0.0):
         """
@@ -3322,7 +3309,7 @@ class Plan:
         # Adjustment for battery cycles metric
         metric += battery_cycle * self.metric_battery_cycle + metric_keep
 
-        return dp4(metric), dp4(battery_value)
+        return round_currency(metric, self.currency_scale), round_currency(battery_value, self.currency_scale)
 
     def pv_scenario_weights(self, with_pv90):
         """
@@ -3646,20 +3633,20 @@ class Plan:
             # to try to avoid constant small changes to SoC target by forcing to keep the current % during a charge period
             # if changing it has little impact - the same weighting a running export gets
             if keep_charge_target is not None and keep_charge_target == calc_percent_limit(try_soc, self.soc_max):
-                metric -= max(0.5, self.metric_min_improvement)
+                metric -= max(0.5 * self.currency_scale, self.metric_min_improvement)
 
             if try_soc == best_soc_min_setting:
                 # Minor weighting to 0%
-                metric -= 0.003
+                metric -= 0.003 * self.currency_scale
             elif try_soc == self.soc_max:
                 # Minor weighting to 100%
-                metric -= 0.002
+                metric -= 0.002 * self.currency_scale
             elif self.set_charge_freeze and try_soc == self.reserve:
                 # Minor weighting to freeze
-                metric -= 0.001
+                metric -= 0.001 * self.currency_scale
 
             # Round metric to 4 DP
-            metric = dp4(metric)
+            metric = round_currency(metric, self.currency_scale)
 
             if self.debug_enable:
                 self.log(
@@ -3999,10 +3986,10 @@ class Plan:
 
             if export_mode_of(this_export_limit) == EXPORT_MODE_IDLE:
                 # Minor weighting to off
-                metric -= 0.002
+                metric -= 0.002 * self.currency_scale
             elif export_limit_is_full_discharge(this_export_limit):
                 # Minor weighting to 0%
-                metric -= 0.001
+                metric -= 0.001 * self.currency_scale
 
             # Adjust to try to keep existing windows
             keep_export = False
@@ -4016,11 +4003,11 @@ class Plan:
                     # same bonus cancels it out and lets "stop now, restart later in this window" win, which is
                     # the export flapping this commitment exists to prevent.
                     if start <= self.minutes_now:
-                        metric -= max(0.5, self.metric_min_improvement_export)
+                        metric -= max(0.5 * self.currency_scale, self.metric_min_improvement_export)
                         keep_export = True
 
             # Round metric to 4 DP
-            metric = dp4(metric)
+            metric = round_currency(metric, self.currency_scale)
 
             if self.debug_enable:
                 self.log(
@@ -4062,7 +4049,7 @@ class Plan:
             # It prevents export oscillation on near-flat multi-slot price peaks where exporting now versus
             # holding and exporting the adjacent equal-priced slot is otherwise a cost coin-toss each cycle.
             if keep_export:
-                min_improvement_scaled = min(min_improvement_scaled, -max(0.5, self.metric_min_improvement_export))
+                min_improvement_scaled = min(min_improvement_scaled, -max(0.5 * self.currency_scale, self.metric_min_improvement_export))
 
             # Rank on the metric plus the option's share of the threshold, so every 5 minutes of export has to earn
             # its share: a step that earns less is only kept when the steps beyond it more than repay it. An export
@@ -4181,7 +4168,7 @@ class Plan:
         if hours_ahead > IO_ADJUST_DISCOUNT_HORIZON_HOURS:
             # Distant period: suppress the discount but keep any penalty
             gradient = max(gradient, 0.0)
-        return gradient
+        return gradient * self.currency_scale
 
     def sort_window_by_price_combined(self, charge_windows, export_windows, calculate_import_low_export=False, calculate_export_high_import=False):
         """
@@ -4203,39 +4190,39 @@ class Plan:
                 average = window["average"] / self.inverter_loss / self.battery_loss + self.metric_battery_cycle
                 if self.carbon_enable:
                     carbon_intensity = self.carbon_intensity.get(max(window["start"] - self.minutes_now, 0), 0)
-                    average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
+                    average += round_currency(carbon_intensity * self.carbon_metric / 1000.0, self.currency_scale, 1)
                 if window["start"] in charge_io_run_starts:
                     # IOG (planned-dispatch) slot: apply the earlier-charge skew gradient
                     average += self._io_rate_adjustment(window["start"], charge_io_run_starts[window["start"]])
                 average += self.metric_self_sufficiency
-                average = dp2(average)  # Round to nearest 0.01 penny to avoid too many bands
+                average = round_currency(average, self.currency_scale, 2)  # Round in calibrated monetary units to bound the number of bands
                 if calculate_import_low_export:
-                    average_export = dp2((self.rate_export.get(window["start"], 0) + self.rate_export.get(window["end"] - PREDICT_STEP, 0)) / 2)
+                    average_export = round_currency((self.rate_export.get(window["start"], 0) + self.rate_export.get(window["end"] - PREDICT_STEP, 0)) / 2, self.currency_scale, 2)
                 else:
                     average_export = 0
                 window_start = window["start"]
-                sort_key = (False, -average, -dp2(average_export), -window_start, "c%02d" % id)
+                sort_key = (False, -average, -round_currency(average_export, self.currency_scale, 2), -window_start, "c%02d" % id)
                 window_sort.append(sort_key)
                 window_links[sort_key] = {}
                 window_links[sort_key]["type"] = "c"
                 window_links[sort_key]["id"] = id
-                window_links[sort_key]["average"] = dp1(average / 2) * 2  # Round to nearest 0.2 penny to avoid too many bands
-                window_links[sort_key]["average_secondary"] = dp1(average_export)  # Round to nearest 0.1 penny to avoid too many bands
+                window_links[sort_key]["average"] = round_currency(average / 2, self.currency_scale, 1) * 2  # 0.2 calibrated penny bands
+                window_links[sort_key]["average_secondary"] = round_currency(average_export, self.currency_scale, 1)  # 0.1 calibrated penny bands
 
                 if self.set_charge_freeze:
                     average = window["average"]
                     if self.carbon_enable:
                         carbon_intensity = self.carbon_intensity.get(window["start"] - self.minutes_now, 0)
-                        average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
+                        average += round_currency(carbon_intensity * self.carbon_metric / 1000.0, self.currency_scale, 1)
                     average += self.metric_self_sufficiency
-                    average = dp2(average)  # Round to nearest 0.01 penny to avoid too many bands
-                    sort_key = (False, -average, -dp2(average_export), -window_start, "cf%02d" % id)
+                    average = round_currency(average, self.currency_scale, 2)  # Round in calibrated monetary units to bound the number of bands
+                    sort_key = (False, -average, -round_currency(average_export, self.currency_scale, 2), -window_start, "cf%02d" % id)
                     window_sort.append(sort_key)
                     window_links[sort_key] = {}
                     window_links[sort_key]["type"] = "cf"
                     window_links[sort_key]["id"] = id
-                    window_links[sort_key]["average"] = dp1(average / 2) * 2  # Round to nearest 0.2 penny to avoid too many bands
-                    window_links[sort_key]["average_secondary"] = dp1(average_export)  # Round to nearest 0.1 penny to avoid too many bands
+                    window_links[sort_key]["average"] = round_currency(average / 2, self.currency_scale, 1) * 2  # 0.2 calibrated penny bands
+                    window_links[sort_key]["average_secondary"] = round_currency(average_export, self.currency_scale, 1)  # 0.1 calibrated penny bands
 
                 id += 1
 
@@ -4248,23 +4235,23 @@ class Plan:
                 average = window["average"] * self.inverter_loss * self.battery_loss_discharge - self.metric_battery_cycle
                 if self.carbon_enable:
                     carbon_intensity = self.carbon_intensity.get(max(window["start"] - self.minutes_now, 0), 0)
-                    average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
-                average = dp1(average)  # Round to nearest 0.01 penny to avoid too many bands
+                    average += round_currency(carbon_intensity * self.carbon_metric / 1000.0, self.currency_scale, 1)
+                average = round_currency(average, self.currency_scale, 1)  # Round in calibrated monetary units to bound the number of bands
                 if calculate_export_high_import:
-                    average_import = dp2((self.rate_import.get(window["start"], 0) + self.rate_import.get(window["end"] - PREDICT_STEP, 0)) / 2)
+                    average_import = round_currency((self.rate_import.get(window["start"], 0) + self.rate_import.get(window["end"] - PREDICT_STEP, 0)) / 2, self.currency_scale, 2)
                     if window["start"] in export_io_run_starts:
                         # IOG (planned-dispatch) slot on the import side: apply the earlier-charge skew gradient
                         average_import += self._io_rate_adjustment(window["start"], export_io_run_starts[window["start"]])
                 else:
                     average_import = 0
                 window_start = window["start"]
-                sort_key = (not self.calculate_export_first, -average, -dp2(average_import), -window_start, "d%02d" % id)
+                sort_key = (not self.calculate_export_first, -average, -round_currency(average_import, self.currency_scale, 2), -window_start, "d%02d" % id)
                 window_sort.append(sort_key)
                 window_links[sort_key] = {}
                 window_links[sort_key]["type"] = "d"
                 window_links[sort_key]["id"] = id
-                window_links[sort_key]["average"] = dp1(average / 2) * 2  # Round to nearest 0.2 penny to avoid too many bands
-                window_links[sort_key]["average_secondary"] = dp1(average_import)  # Round to nearest 0.1 penny to avoid too many bands
+                window_links[sort_key]["average"] = round_currency(average / 2, self.currency_scale, 1) * 2  # 0.2 calibrated penny bands
+                window_links[sort_key]["average_secondary"] = round_currency(average_import, self.currency_scale, 1)  # 0.1 calibrated penny bands
 
                 if self.set_export_freeze:
                     pv_period = 0
@@ -4275,15 +4262,15 @@ class Plan:
                         average = window["average"]
                         if self.carbon_enable:
                             carbon_intensity = self.carbon_intensity.get(window["start"] - self.minutes_now, 0)
-                            average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
-                        average = dp2(average)  # Round to nearest 0.01 penny to avoid too many bands
-                        sort_key = (not self.calculate_export_first, -average, -dp2(average_import), -window_start, "df%02d" % id)
+                            average += round_currency(carbon_intensity * self.carbon_metric / 1000.0, self.currency_scale, 1)
+                        average = round_currency(average, self.currency_scale, 2)  # Round in calibrated monetary units to bound the number of bands
+                        sort_key = (not self.calculate_export_first, -average, -round_currency(average_import, self.currency_scale, 2), -window_start, "df%02d" % id)
                         window_sort.append(sort_key)
                         window_links[sort_key] = {}
                         window_links[sort_key]["type"] = "df"
                         window_links[sort_key]["id"] = id
-                        window_links[sort_key]["average"] = dp1(average / 2) * 2  # Round to nearest 0.2 penny to avoid too many bands
-                        window_links[sort_key]["average_secondary"] = dp1(average_import)  # Round to nearest 0.1 penny to avoid too many bands
+                        window_links[sort_key]["average"] = round_currency(average / 2, self.currency_scale, 1) * 2  # 0.2 calibrated penny bands
+                        window_links[sort_key]["average_secondary"] = round_currency(average_import, self.currency_scale, 1)  # 0.1 calibrated penny bands
 
                 id += 1
 
@@ -4335,7 +4322,7 @@ class Plan:
         """
         Sort the charge windows by highest price first, return a list of window IDs
         """
-        return sorted(range(len(windows)), key=lambda index: (-dp2(windows[index]["average"]), -index if reverse_time else index))
+        return sorted(range(len(windows)), key=lambda index: (-round_currency(windows[index]["average"], self.currency_scale, 2), -index if reverse_time else index))
 
     def discard_unused_charge_slots(self, charge_limit_best, charge_window_best, reserve):
         """
@@ -4376,7 +4363,7 @@ class Plan:
                 # Combine two windows of the same charge target provided the rates are the same or low power mode is off (low power mode can skew the charge into the more expensive slot)
                 new_window_best[-1]["end"] = end
                 new_window_best[-1]["target"] = window.get("target", limit)
-                new_window_best[-1]["average"] = dp2((new_window_best[-1]["average"] + window["average"]) / 2)
+                new_window_best[-1]["average"] = round_currency((new_window_best[-1]["average"] + window["average"]) / 2, self.currency_scale, 2)
                 if self.debug_enable:
                     self.log("Combine charge slot {} with previous (same target) - target soc {} kWh slot {} start {} end {} limit {}".format(window_n, new_limit_best[-1], new_window_best[-1], start, end, limit))
             elif (
@@ -4522,7 +4509,7 @@ class Plan:
         weightings), and the fix was to gate on the unadjusted whole-plan metric, which is what this
         trial uses. An in-progress export worth anything at all fails the gate and is kept.
         """
-        eps = 0.02
+        eps = 0.02 * self.currency_scale
         soc_eps = 0.1
         record_limit = self.end_record + self.minutes_now
         baseline = None
@@ -4803,7 +4790,7 @@ class Plan:
 
         Returns the number of merges made.
         """
-        eps = 0.02
+        eps = 0.02 * self.currency_scale
         windows = list(self.export_window_best)
         limits = list(self.export_limits_best)
         baseline = None
@@ -5444,7 +5431,7 @@ class Plan:
         # defaults negative (it deliberately breaks ties towards later windows) which for a
         # symmetric charge swap would let the metric increase and cause churn, so use a small
         # positive gate here: a swap is only kept if it lowers the metric by at least this amount.
-        min_improvement_swap = 0.1
+        min_improvement_swap = 0.1 * self.currency_scale
 
         swapped_target = {}
         swapped = True
@@ -7310,13 +7297,13 @@ class Plan:
 
                         # Boost on gas rate vs import price
                         if self.iboost_gas and self.rate_gas:
-                            gas_rate = self.rate_gas.get(start, 99) * self.iboost_gas_scale
+                            gas_rate = self.rate_gas.get(start, 99 * self.currency_scale) * self.iboost_gas_scale
                             if price > gas_rate:
                                 rate_okay = False
 
                         # Boost on gas rate vs export price
                         if self.iboost_gas_export and self.rate_gas:
-                            gas_rate = self.rate_gas.get(start, 99) * self.iboost_gas_scale
+                            gas_rate = self.rate_gas.get(start, 99 * self.currency_scale) * self.iboost_gas_scale
                             if export_price > gas_rate:
                                 rate_okay = False
 
